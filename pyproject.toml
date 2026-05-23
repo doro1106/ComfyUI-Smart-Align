@@ -1,0 +1,8 @@
+[project]
+name = "comfyui-smart-align"
+version = "0.1.0"
+description = "ComfyUI frontend extension for node alignment."
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 100

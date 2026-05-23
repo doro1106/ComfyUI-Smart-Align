@@ -1,0 +1,10 @@
+web/node_modules/
+web/tsconfig.tsbuildinfo
+task_progress.md
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+.DS_Store
+Thumbs.db
