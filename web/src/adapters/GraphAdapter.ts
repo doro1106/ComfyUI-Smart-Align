@@ -107,7 +107,17 @@ export class GraphAdapter implements ComfyAdapter {
       return
     }
 
-    const items = this.getSelectedItems(context)
+    // 撤销时扫描整个工作流，不能要求用户保持原来的选择状态。
+    const graph = context.graph as any
+    // 合并工作流中的普通节点和组框。
+    const graphItems = [
+      ...(Array.isArray(graph?._nodes ?? graph?.nodes) ? (graph?._nodes ?? graph?.nodes) : []),
+      ...(Array.isArray(graph?._groups ?? graph?.groups) ? (graph?._groups ?? graph?.groups) : [])
+    ]
+    // 转换为插件通用对象，供撤销记录按唯一编号查找。
+    const items = graphItems
+      .map((node) => normalizeComfyNode(node, context))
+      .filter((item): item is AlignItem => Boolean(item))
     for (const snapshotItem of snapshot.items) {
       const item = byLocator(items, snapshotItem.locatorId)
       if (!item) {
@@ -125,6 +135,21 @@ export class GraphAdapter implements ComfyAdapter {
 
   showToast(message: string, type: "info" | "success" | "warning" | "error" = "info"): void {
     showToast(this.app, message, type)
+  }
+
+  getGroupChildren(context: GraphContext, groups: AlignItem[]): AlignItem[] {
+    const result: AlignItem[] = []
+    const seen = new Set<string>()
+    for (const group of groups) {
+      if (group.type !== "group") continue
+      for (const child of this.groupChildItems(context, group)) {
+        if (!seen.has(child.locatorId)) {
+          seen.add(child.locatorId)
+          result.push(child)
+        }
+      }
+    }
+    return result
   }
 
   private selectedGroupChildLocatorIds(context: GraphContext, items: AlignItem[]): Set<string> {
@@ -174,7 +199,8 @@ export class GraphAdapter implements ComfyAdapter {
     return candidates
       .map((node) => normalizeComfyNode(node, context))
       .filter((item): item is AlignItem => Boolean(item))
-      .filter((item) => item.type !== "group" && !item.locked)
+      // 组整体移动时，锁定节点也必须跟随，才能保持内部布局。
+      .filter((item) => item.type !== "group")
       .filter((item) => nativeChildren.length > 0 || itemInsideGroup(item, group))
   }
 

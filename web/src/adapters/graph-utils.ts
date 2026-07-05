@@ -104,30 +104,174 @@ function graphGroups(graph: AnyRecord | null): any[] {
   return Array.isArray(groups) ? groups.filter(Boolean) : []
 }
 
+/**
+ * 修复：选中两个组框后对齐无效的问题
+ *
+ * 原代码的问题：
+ * - canvas.selected_group（单数）在 ComfyUI 中可能是一个单独的组对象
+ * - 但代码走到 `selected && typeof selected === "object"` 分支后，
+ *   用 Object.entries(selected) 遍历组对象的属性名，结果找不到组
+ * - canvas.selected_groups（复数）根本没机会被检查
+ *
+ * 修复方式：
+ * 1. 先单独检查 canvas.selected_group 能否解析出选中的组
+ * 2. 如果它是一个"组对象"（有 bounding/pos/id 等属性），直接包装成数组
+ * 3. 再单独检查 canvas.selected_groups（复数），正确处理数组/Set/Map/对象
+ * 4. 最后再走兜底：检查每个组的 selected 标记
+ * 5. 前面每步找到结果就立即返回，不再往后走
+ */
 function selectedGroupsFromCanvas(canvas: AnyRecord | null | undefined, groups: any[]): any[] {
-  const selected = canvas?.selected_group ?? canvas?.selectedGroup ?? canvas?.selected_groups ?? canvas?.selectedGroups
+  // 同时读取“当前组”和“全部已选组”，不能找到一个后就提前结束。
+  const mergedGroups = uniqueItems([
+    // 合并单数组字段中的组框。
+    ...resolveSelectedGroupsSource(canvas?.selected_group ?? canvas?.selectedGroup, groups),
+    // 合并复数组字段中的全部组框。
+    ...resolveSelectedGroupsSource(canvas?.selected_groups ?? canvas?.selectedGroups, groups),
+    // 最后合并组对象自身的选中标记。
+    ...groups.filter((group) => Boolean(group?.selected || group?.is_selected || group?._selected))
+  ])
+  // 找到任何组框后返回完整的合并结果。
+  if (mergedGroups.length > 0) return mergedGroups
 
-  if (Array.isArray(selected)) {
-    return selected.map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+  // ---------------------------------------------------------------
+  // 第1步：检查 canvas.selected_group（单数）
+  // ---------------------------------------------------------------
+  const sg = canvas?.selected_group ?? canvas?.selectedGroup
+
+  // 如果是 Set
+  if (sg instanceof Set) {
+    const r = Array.from(sg.values()).map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+    if (r.length > 0) return r
   }
 
-  if (selected instanceof Map) {
-    return Array.from(selected.entries())
+  // 如果是 Map
+  if (sg instanceof Map) {
+    const r = Array.from(sg.entries())
+      .map(([key, value]) => resolveSelectedGroupEntry(key, value, groups))
+      .filter(Boolean)
+    if (r.length > 0) return r
+  }
+
+  // 如果是数组
+  if (Array.isArray(sg)) {
+    const r = sg.map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+    if (r.length > 0) return r
+  }
+
+  // 最关键：如果 selected_group 是一个"组对象"（有 bounding/pos/id 等属性）
+  // 那么就把它当作选中了 1 个组来处理
+  if (isGroupObject(sg)) {
+    const resolved = resolveSelectedGroup(sg, groups)
+    if (resolved) return [resolved]
+  }
+
+  // ---------------------------------------------------------------
+  // 第2步：检查 canvas.selected_groups（复数），可能存了全部选中的组
+  // ---------------------------------------------------------------
+  const sgs = canvas?.selected_groups ?? canvas?.selectedGroups
+  if (sgs !== null && sgs !== undefined) {
+    // 数组
+    if (Array.isArray(sgs)) {
+      const r = sgs.map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+      if (r.length > 0) return r
+    }
+    // Set
+    if (sgs instanceof Set) {
+      const r = Array.from(sgs.values()).map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+      if (r.length > 0) return r
+    }
+    // Map
+    if (sgs instanceof Map) {
+      const r = Array.from(sgs.entries())
+        .map(([key, value]) => resolveSelectedGroupEntry(key, value, groups))
+        .filter(Boolean)
+      if (r.length > 0) return r
+    }
+    // 普通对象 { id: true, id2: true, ... } 或 { id: groupObj, ... }
+    if (typeof sgs === "object" && !Array.isArray(sgs) && !(sgs instanceof Set) && !(sgs instanceof Map)) {
+      const r = Object.entries(sgs)
+        .map(([key, value]) => resolveSelectedGroupEntry(key, value, groups))
+        .filter(Boolean)
+      if (r.length > 0) return r
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // 第3步：兜底——检查每个组自己的 selected 标记
+  // ---------------------------------------------------------------
+  const selfSelected = groups.filter((group) =>
+    Boolean(group?.selected || group?.is_selected || group?._selected)
+  )
+  if (selfSelected.length > 0) {
+    return selfSelected
+  }
+
+  // 实在找不到，返回空数组
+  return []
+}
+
+// 把 ComfyUI 不同格式的组选中数据统一转换成组对象数组。
+function resolveSelectedGroupsSource(source: unknown, groups: any[]): any[] {
+  // 没有数据时返回空数组。
+  if (source === null || source === undefined) return []
+  // 数组和 Set 都按单个值解析。
+  if (Array.isArray(source) || source instanceof Set) {
+    // 读取数组或 Set 中保存的每个组。
+    const values = Array.isArray(source) ? source : Array.from(source.values())
+    // 解析后去掉无效结果。
+    return values.map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+  }
+  // Map 使用键和值共同解析。
+  if (source instanceof Map) {
+    // 返回 Map 中所有有效组对象。
+    return Array.from(source.entries())
       .map(([key, value]) => resolveSelectedGroupEntry(key, value, groups))
       .filter(Boolean)
   }
-
-  if (selected instanceof Set) {
-    return Array.from(selected.values()).map((item) => resolveSelectedGroup(item, groups)).filter(Boolean)
+  // 一个完整组对象直接作为单个已选组处理。
+  if (isGroupObject(source)) {
+    // 尝试映射到工作流中的真实组对象。
+    const group = resolveSelectedGroup(source, groups)
+    // 映射成功后返回单元素数组。
+    return group ? [group] : []
   }
-
-  if (selected && typeof selected === "object") {
-    return Object.entries(selected)
+  // 普通对象通常是“组编号到选中状态”的映射表。
+  if (typeof source === "object") {
+    // 解析映射表中的全部有效组对象。
+    return Object.entries(source as AnyRecord)
       .map(([key, value]) => resolveSelectedGroupEntry(key, value, groups))
       .filter(Boolean)
   }
+  // 字符串或数字可能直接表示组编号。
+  const group = resolveSelectedGroup(source, groups)
+  // 找到组时返回单元素数组。
+  return group ? [group] : []
+}
 
-  return groups.filter((group) => Boolean(group?.selected || group?.is_selected || group?._selected))
+/**
+ * 判断一个对象"看起来像组对象"还是"键值映射表"
+ *
+ * 组对象通常有：
+ * - bounding / bounds（包围盒坐标）
+ * - computeInsideNodes / recomputeInsideNodes（组计算方法）
+ * - _nodes（组内子节点列表）
+ * - 或同时有 id + (pos/size)
+ *
+ * 而 { "5": true, "7": true } 这种是键值映射，不是组对象
+ */
+function isGroupObject(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value) || value instanceof Set || value instanceof Map) {
+    return false
+  }
+  const obj = value as AnyRecord
+  return Boolean(
+    obj.bounding ||                    // LiteGraph 组的包围盒坐标数组
+    obj.bounds ||                      // 另一种命名
+    obj.computeInsideNodes ||          // 组有计算内部节点的方法
+    obj.recomputeInsideNodes ||
+    obj._nodes ||                      // 组直接持有子节点
+    (typeof obj.id !== "undefined" && (obj.pos || obj.size))  // 有 id 且有位置/尺寸
+  )
 }
 
 function resolveSelectedEntry(key: unknown, value: unknown, nodes: any[], groups: any[]): any | null {

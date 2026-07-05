@@ -5,6 +5,7 @@ export const usePanelStore = defineStore("smart-align-panel", {
   state: () => ({
     isAlignPanelOpen: false,
     holdMode: false,
+    holdOpenSuppressed: false,
     isAltPressed: false,
     hoveredAction: null as AlignAction | null,
     spacing: 32,
@@ -50,6 +51,12 @@ export const usePanelStore = defineStore("smart-align-panel", {
     },
     setHoldMode(value: boolean) {
       this.holdMode = value
+    },
+    suppressHoldOpenUntilKeyup() {
+      this.holdOpenSuppressed = true
+    },
+    clearHoldOpenSuppression() {
+      this.holdOpenSuppressed = false
     },
     setNodeHorizontalSpacing(value: number) {
       this.nodeHorizontalSpacing = value

@@ -11,4 +11,5 @@ export interface ComfyAdapter {
   restoreSnapshot(snapshot: OperationSnapshot): void
   refresh(context: GraphContext): void
   showToast(message: string, type?: "info" | "success" | "warning" | "error"): void
+  getGroupChildren?(context: GraphContext, groups: AlignItem[]): AlignItem[]
 }

@@ -6,6 +6,8 @@ import { getAdapter, refreshAdapter } from "@/services/adapter.service"
 import { spacingForAction } from "@/services/spacing.service"
 import { usePanelStore } from "@/stores/panel.store"
 import type { AlignAction } from "@/core/types"
+// 使用统一选择规则判断节点间距还是组间距。
+import { resolveEffectiveSelection } from "@/services/selection.service"
 
 const panel = usePanelStore()
 const horizontalSpacing = computed({
@@ -40,13 +42,17 @@ const actions: Array<{
 function execute(action: AlignAction) {
   const adapter = refreshAdapter()
   const context = adapter.getActiveGraphContext()
-  const selected = adapter.getSelectedItems(context)
+  // 读取 ComfyUI 返回的原始选择对象。
+  const rawSelected = adapter.getSelectedItems(context)
+  // 去掉已选组框中的内部节点，保证间距类型判断正确。
+  const selected = resolveEffectiveSelection(adapter, context, rawSelected).items
   new CommandService(getAdapter()).execute(action, {
     reverse: panel.isAltPressed,
     spacing: spacingForAction(action, selected, panel)
   })
 
   if (panel.holdMode) {
+    panel.suppressHoldOpenUntilKeyup()
     panel.closeAll()
   }
 }

@@ -19,11 +19,18 @@ function dispatchPanelCommand(command: string): void {
 function togglePanel(): void {
   refreshAdapter(app)
   const panel = usePanelStore()
+  if (panel.holdMode && panel.holdOpenSuppressed) {
+    return
+  }
   dispatchPanelCommand(panel.holdMode ? "smart-align:open-panel" : "smart-align:toggle-panel")
 }
 
 function openPanel(): void {
   refreshAdapter(app)
+  const panel = usePanelStore()
+  if (panel.holdMode && panel.holdOpenSuppressed) {
+    return
+  }
   dispatchPanelCommand("smart-align:open-panel")
 }
 
@@ -101,6 +108,7 @@ function registerFallbackKeybinding(): void {
       event.stopImmediatePropagation()
       executeHoveredAction()
       closePanel()
+      panel.clearHoldOpenSuppression()
     },
     true
   )

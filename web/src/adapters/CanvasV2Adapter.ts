@@ -48,6 +48,12 @@ export class CanvasV2Adapter implements ComfyAdapter {
       const item = items.find(i => i.locatorId === transform.locatorId)
       if (!item) continue
 
+      // 在移动组框前读取子节点，避免组框坐标变化影响范围判断。
+      const groupChildren = item.type === "group" ? this.groupChildEntries(context, item) : []
+      // 计算组框本次横向移动距离。
+      const dx = transform.x - item.x
+      // 计算组框本次纵向移动距离。
+      const dy = transform.y - item.y
       const node = item.ref as AnyObj
       let ok = false
 
@@ -65,6 +71,28 @@ export class CanvasV2Adapter implements ComfyAdapter {
       }
 
       this.forceDomPosition(String(node.id), transform)
+
+      // 非父子绑定节点不会自动跟随组框，需要手动增加相同位移。
+      for (const childEntry of groupChildren.filter((entry) => !entry.parentLinked)) {
+        // 保持子节点大小不变，只增加组框的移动距离。
+        const childTransform: AlignTransform = {
+          locatorId: childEntry.item.locatorId,
+          x: childEntry.item.x + dx,
+          y: childEntry.item.y + dy,
+          width: childEntry.item.width,
+          height: childEntry.item.height
+        }
+        // 同步更新 VueFlow 包装节点。
+        this.updateVueFlowNode(childEntry.item.ref as AnyObj, childTransform)
+        // 同步更新包装节点直接保存的位置。
+        this.setNodeProps(childEntry.item.ref as AnyObj, childTransform)
+        // 取得 ComfyUI 内部的真实节点。
+        const childRef = childEntry.item.ref as AnyObj
+        // 同步更新 ComfyUI 内部真实节点的位置。
+        if (childRef.data?.node) this.applyToLiteNode(childRef.data.node, childTransform)
+        // 立即刷新当前显示位置。
+        this.forceDomPosition(String(childRef.id), childTransform)
+      }
 
       if (ok) applied++
     }
@@ -92,7 +120,12 @@ export class CanvasV2Adapter implements ComfyAdapter {
 
   restoreSnapshot(snapshot: OperationSnapshot): void {
     const context = this.getActiveGraphContext()
-    const items = this.getSelectedItems(context)
+    // 撤销时扫描工作流全部节点，不能依赖用户仍然保持原来的选择。
+    const items = this.getAllV2Nodes()
+      // 把 VueFlow 包装节点转换成插件通用格式。
+      .map((node) => this.normalizeVueFlowNode(node, context))
+      // 去掉无法识别的数据。
+      .filter((item): item is AlignItem => item !== null)
 
     for (const si of snapshot.items) {
       const item = items.find(i => i.locatorId === si.locatorId)
@@ -128,6 +161,194 @@ export class CanvasV2Adapter implements ComfyAdapter {
     }
     const level = type === "error" ? "error" : type === "warning" ? "warn" : "log"
     console[level](`[SmartAlign] ${message}`)
+  }
+
+  getGroupChildren(context: GraphContext, groups: AlignItem[]): AlignItem[] {
+    // 保存所有组框找到的内部节点。
+    const result: AlignItem[] = []
+    // 避免嵌套数据源导致同一节点重复出现。
+    const seen = new Set<string>()
+    // 逐个处理已选组框。
+    for (const group of groups) {
+      // 普通节点不需要查询内部节点。
+      if (group.type !== "group") continue
+      // 使用父子关系、内部列表和范围判断查找组内节点。
+      for (const entry of this.groupChildEntries(context, group)) {
+        // 读取已经标准化的节点对象。
+        const item = entry.item
+        // 第一次遇到当前节点时才加入结果。
+        if (!seen.has(item.locatorId)) {
+          seen.add(item.locatorId)
+          result.push(item)
+        }
+      }
+    }
+    return result
+  }
+
+  // 返回组内节点，并记录节点是否由 VueFlow 父子关系自动带动。
+  private groupChildEntries(
+    context: GraphContext,
+    group: AlignItem
+  ): Array<{ item: AlignItem; parentLinked: boolean }> {
+    // 收集当前 VueFlow 中的全部节点包装对象。
+    const allNodes = this.getAllV2Nodes()
+    // 没有节点时直接返回空结果。
+    if (allNodes.length === 0) return []
+    // 读取当前组框编号。
+    const groupId = String(group.id)
+    // 保存最终找到的子节点。
+    const result: Array<{ item: AlignItem; parentLinked: boolean }> = []
+    // 避免一个节点被多种识别方式重复加入。
+    const seen = new Set<string>()
+    // 统一加入子节点并保留父子绑定信息。
+    const append = (node: AnyObj, parentLinked: boolean) => {
+      // 把 VueFlow 节点转换成插件通用格式。
+      const item = this.normalizeVueFlowNode(node, context)
+      // 组框本身和重复节点不能作为内部普通节点加入。
+      if (!item || item.type === "group" || seen.has(item.locatorId)) return
+      // 记录当前节点已经加入。
+      seen.add(item.locatorId)
+      // 锁定节点也必须保留，确保组内布局不会散开。
+      result.push({ item, parentLinked })
+    }
+
+    // 优先使用 VueFlow 明确的父子关系。
+    for (const node of allNodes) {
+      // 兼容不同版本使用的父节点字段名。
+      const parentId = String(node.parentId ?? node.parentNode ?? node.parent_node ?? "")
+      // 父节点编号一致时，节点会由 VueFlow 自动跟随组框。
+      if (parentId === groupId) append(node, true)
+    }
+
+    // 取得组框内部保存的 LiteGraph 组对象。
+    const groupRef = group.ref as AnyObj
+    // 优先使用包装对象内部的真实组对象。
+    const nativeGroup = groupRef?.data?.node ?? groupRef?.internals?.userNode?.data?.node ?? groupRef
+    // 取得全部真实节点，供 ComfyUI 的组计算方法使用。
+    const nativeNodes = allNodes.map((node) => node?.data?.node ?? node?.internals?.userNode ?? node)
+    // 读取组对象直接保存的内部节点列表。
+    let nativeChildren = Array.isArray(nativeGroup?._nodes) ? nativeGroup._nodes : []
+    // 没有直接列表时，调用 ComfyUI 提供的组内节点计算方法。
+    if (nativeChildren.length === 0) {
+      for (const method of ["computeInsideNodes", "recomputeInsideNodes"]) {
+        // 读取当前计算方法。
+        const fn = nativeGroup?.[method]
+        // 当前版本没有这个方法时继续检查下一个。
+        if (typeof fn !== "function") continue
+        try {
+          // 调用 ComfyUI 原生方法计算内部节点。
+          const calculated = fn.call(nativeGroup, nativeNodes)
+          // 方法可能直接返回数组，也可能写入组对象的 _nodes。
+          nativeChildren = Array.isArray(calculated)
+            ? calculated
+            : Array.isArray(nativeGroup?._nodes)
+              ? nativeGroup._nodes
+              : []
+        } catch (error) {
+          // 输出诊断信息，但不影响后面的范围兜底判断。
+          console.warn(`[SmartAlign] ${method} failed`, error)
+        }
+        // 已经找到内部节点后停止继续调用其他方法。
+        if (nativeChildren.length > 0) break
+      }
+    }
+
+    // 把真实内部节点映射回 VueFlow 包装节点。
+    for (const nativeChild of nativeChildren) {
+      // 读取真实节点编号。
+      const childId = String(nativeChild?.id ?? nativeChild?.graph_node_id ?? "")
+      // 通过对象引用或编号找到对应包装节点。
+      const wrapper = allNodes.find((node) => {
+        return (
+          node === nativeChild ||
+          node?.data?.node === nativeChild ||
+          node?.internals?.userNode === nativeChild ||
+          (childId !== "" && this.v2NodeMatchesId(node, childId))
+        )
+      })
+      // 找到包装节点后按普通非父子节点加入。
+      if (wrapper) append(wrapper, false)
+    }
+
+    // 原生关系缺失时，使用绝对坐标判断完全位于组框内的节点。
+    if (result.length === 0) {
+      // 读取组框四条边的位置。
+      const groupBounds = this.absoluteBounds(groupRef, group)
+      // 检查全部普通节点是否完全位于组框范围内。
+      for (const node of allNodes) {
+        // 跳过组框自己。
+        if (String(this.v2NodeId(node) ?? "") === groupId) continue
+        // 转换节点数据，供范围判断使用。
+        const item = this.normalizeVueFlowNode(node, context)
+        // 其他组框不能作为当前组的内部普通节点。
+        if (!item || item.type === "group") continue
+        // 使用绝对坐标读取节点范围。
+        const bounds = this.absoluteBounds(node, item)
+        // 完全位于组框内时加入结果。
+        if (this.boundsInside(bounds, groupBounds)) append(node, false)
+      }
+    }
+
+    // 返回组框的全部内部节点。
+    return result
+  }
+
+  // 读取节点在整个画布上的绝对范围。
+  private absoluteBounds(node: AnyObj, fallback: AlignItem) {
+    // 父子节点优先使用 VueFlow 提供的绝对坐标。
+    const position =
+      this.readPositionObject(node?.positionAbsolute) ??
+      this.readPositionObject(node?.internals?.positionAbsolute) ??
+      this.readPositionObject(node?.computedPosition) ??
+      { x: fallback.x, y: fallback.y }
+    // 返回范围判断需要的四条边。
+    return {
+      left: position.x,
+      top: position.y,
+      right: position.x + fallback.width,
+      bottom: position.y + fallback.height
+    }
+  }
+
+  // 判断一个节点是否完整位于组框范围内。
+  private boundsInside(
+    child: { left: number; top: number; right: number; bottom: number },
+    group: { left: number; top: number; right: number; bottom: number }
+  ): boolean {
+    // 允许两像素误差，避免小数坐标造成误判。
+    const tolerance = 2
+    // 四条边都在组框内才算真正属于这个组。
+    return (
+      child.left >= group.left - tolerance &&
+      child.right <= group.right + tolerance &&
+      child.top >= group.top - tolerance &&
+      child.bottom <= group.bottom + tolerance
+    )
+  }
+
+  private getAllV2Nodes(): any[] {
+    const roots = this.v2SelectionRoots()
+    const all: any[] = []
+    const seen = new Set<any>()
+    for (const root of roots) {
+      const collections = [
+        root?.nodes,
+        root?.nodeLookup,
+        root?.nodeInternals,
+        root?.nodeMap,
+        root?.nodesById
+      ]
+      for (const col of collections) {
+        for (const node of this.nodesFromCollection(col)) {
+          if (!seen.has(node)) {
+            seen.add(node)
+            all.push(node)
+          }
+        }
+      }
+    }
+    return all
   }
 
   private getSelectedV2Nodes(): any[] {
@@ -470,7 +691,7 @@ export class CanvasV2Adapter implements ComfyAdapter {
       y: pos.y,
       width: size.width,
       height: size.height,
-      locked: Boolean(node.locked ?? node.data?.locked ?? false),
+      locked: Boolean(node.locked ?? node.data?.locked ?? node.data?.node?.locked ?? false),
       collapsed: Boolean(node.collapsed ?? node.data?.collapsed ?? false)
     })
   }

@@ -35,4 +35,8 @@ export class UnknownAdapter implements ComfyAdapter {
   showToast(message: string, type: "info" | "success" | "warning" | "error" = "info"): void {
     console[type === "error" ? "error" : type === "warning" ? "warn" : "log"](`[SmartAlign] ${message}`)
   }
+
+  getGroupChildren(): AlignItem[] {
+    return []
+  }
 }
